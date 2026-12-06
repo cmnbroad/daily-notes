@@ -3,6 +3,7 @@
 Daily Notes Emailer
 Picks a random date-keyed entry from Apple Notes "Daily Archive" and sends it as HTML email.
 """
+import gzip
 import html
 import json
 import logging
@@ -10,8 +11,9 @@ import os
 import random
 import re
 import smtplib
-import subprocess
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -43,56 +45,237 @@ DATE_TEXT_RE = re.compile(
 
 # ---------------------------------------------------------------------------
 # Apple Notes access
+#
+# Notes' AppleScript `body` drops block-quote and indent formatting, so notes
+# are read from Notes' local database instead. Each note body is a gzipped
+# protobuf holding the plain text plus "attribute runs" that style it.
 # ---------------------------------------------------------------------------
 
-GET_NOTE_LIST_SCRIPT = '''\
-tell application "Notes"
-    set out to ""
-    set arch to missing value
-    repeat with acct in accounts
-        try
-            set arch to folder "Daily Archive" of acct
-            exit repeat
-        end try
-    end repeat
-    if arch is missing value then return "ERR:no folder"
-    -- notes directly in Daily Archive (no sub-folders in this setup)
-    repeat with n in (notes of arch)
-        set out to out & (id of n) & "|" & (name of n) & linefeed
-    end repeat
-    -- also check sub-folders in case they exist
-    repeat with mf in (folders of arch)
-        repeat with n in (notes of mf)
-            set out to out & (id of n) & "|" & (name of n) & linefeed
-        end repeat
-    end repeat
-    return out
-end tell'''
+NOTES_DB = os.path.expanduser(
+    '~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite')
+
+# ParagraphStyle.style_type values used by Notes
+STYLE_TITLE, STYLE_HEADING, STYLE_SUBHEADING, STYLE_MONOSPACED = 0, 1, 2, 4
+STYLE_BULLET, STYLE_DASH, STYLE_NUMBERED, STYLE_CHECKLIST = 100, 101, 102, 103
+LIST_STYLES = (STYLE_BULLET, STYLE_DASH, STYLE_NUMBERED, STYLE_CHECKLIST)
+
+OBJECT_CHAR = '￼'  # placeholder for attachments (images, tables, tags)
+INDENT_EM = 2
+QUOTE_STYLE = 'border-left: 3px solid #ccc; padding-left: .8em; color: #555;'
+
+
+def _db_connect():
+    try:
+        con = sqlite3.connect(f'file:{NOTES_DB}?mode=ro', uri=True)
+        con.execute('SELECT 1 FROM ZICNOTEDATA LIMIT 1')  # fails here if access is denied
+        return con
+    except sqlite3.OperationalError as e:
+        raise RuntimeError(
+            f'cannot open {NOTES_DB} ({e}); grant Full Disk Access to '
+            f'{sys.executable} in System Settings > Privacy & Security') from e
 
 
 def get_note_list():
-    r = subprocess.run(['osascript', '-e', GET_NOTE_LIST_SCRIPT],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip() or 'osascript error listing notes')
-    out = r.stdout.strip()
-    if out.startswith('ERR:'):
-        raise RuntimeError(out[4:])
-    notes = []
-    for line in out.splitlines():
-        if '|' in line:
-            nid, _, title = line.partition('|')
-            notes.append((nid.strip(), title.strip()))
-    return notes
+    """Return [(note_pk, title)] for notes in "Daily Archive" and its sub-folders."""
+    with closing(_db_connect()) as con:
+        rows = con.execute('''
+            SELECT n.Z_PK, n.ZTITLE1
+            FROM ZICCLOUDSYNCINGOBJECT n
+            JOIN ZICCLOUDSYNCINGOBJECT f ON n.ZFOLDER = f.Z_PK
+            LEFT JOIN ZICCLOUDSYNCINGOBJECT p ON f.ZPARENT = p.Z_PK
+            WHERE (f.ZTITLE2 = 'Daily Archive' OR p.ZTITLE2 = 'Daily Archive')
+              AND n.ZNOTEDATA IS NOT NULL
+              AND COALESCE(n.ZMARKEDFORDELETION, 0) = 0
+              AND COALESCE(n.ZISPASSWORDPROTECTED, 0) = 0
+        ''').fetchall()
+    if not rows:
+        raise RuntimeError('no notes found in a "Daily Archive" folder')
+    return [(pk, title or '') for pk, title in rows]
 
 
-def get_note_body(note_id):
-    safe = note_id.replace('\\', '\\\\').replace('"', '\\"')
-    script = f'tell application "Notes"\nreturn body of note id "{safe}"\nend tell'
-    r = subprocess.run(['osascript', '-e', script], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip() or 'osascript error fetching note body')
-    return r.stdout
+def get_note_body(note_pk):
+    """Return the note as HTML: a flat sequence of <div>, <ul> and <ol> blocks."""
+    with closing(_db_connect()) as con:
+        row = con.execute(
+            'SELECT ZDATA FROM ZICNOTEDATA WHERE ZNOTE = ?', (note_pk,)).fetchone()
+    if not row or not row[0]:
+        return ''
+    text, runs = parse_note_data(row[0])
+    return note_to_html(text, runs)
+
+
+def _varint(buf, i):
+    result = shift = 0
+    while True:
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7f) << shift
+        shift += 7
+        if not b & 0x80:
+            return result, i
+
+
+def _pb_fields(buf):
+    """Decode one protobuf message into a {field_number: [values]} dict."""
+    out = {}
+    i = 0
+    while i < len(buf):
+        key, i = _varint(buf, i)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            val, i = _varint(buf, i)
+        elif wire == 2:
+            n, i = _varint(buf, i)
+            val, i = buf[i:i + n], i + n
+        elif wire == 1:
+            val, i = buf[i:i + 8], i + 8
+        elif wire == 5:
+            val, i = buf[i:i + 4], i + 4
+        else:
+            raise ValueError(f'unsupported protobuf wire type {wire}')
+        out.setdefault(field, []).append(val)
+    return out
+
+
+def parse_note_data(data):
+    """
+    Decode a ZICNOTEDATA.ZDATA blob into (text, runs).
+    Each run is a dict of attributes covering the next `length` UTF-16 units.
+    """
+    store = _pb_fields(gzip.decompress(data))
+    note = _pb_fields(_pb_fields(store[2][0])[3][0])
+    text = note[2][0].decode('utf-8')
+    runs = []
+    for raw in note.get(5, []):
+        r = _pb_fields(raw)
+        ps = _pb_fields(r[2][0]) if 2 in r else {}
+        checklist = _pb_fields(ps[5][0]) if 5 in ps else {}
+        runs.append({
+            'length': r[1][0],
+            'style': ps.get(1, [None])[0],
+            'indent': ps.get(4, [0])[0],
+            'quote': bool(ps.get(8, [0])[0]),
+            'checked': bool(checklist.get(2, [0])[0]),
+            'weight': r.get(5, [0])[0],  # 1 bold, 2 italic, 3 bold italic
+            'underline': bool(r.get(6, [0])[0]),
+            'strike': bool(r.get(7, [0])[0]),
+            'link': r[9][0].decode('utf-8') if 9 in r else None,
+        })
+    return text, runs
+
+
+def _paragraphs(text, runs):
+    """
+    Split styled text into paragraphs: [(paragraph_attrs, [(chunk, attrs)])].
+    Notes stores a paragraph's style on the run holding its closing newline.
+    """
+    u16 = text.encode('utf-16-le')
+    pos = 0
+    paras, current = [], []
+    for run in runs:
+        chunk = u16[pos * 2:(pos + run['length']) * 2].decode('utf-16-le')
+        pos += run['length']
+        *closed, rest = chunk.split('\n')
+        for piece in closed:
+            current.append((piece, run))
+            paras.append((run, current))
+            current = []
+        if rest:
+            current.append((rest, run))
+    if current:
+        paras.append((current[-1][1], current))
+    return paras
+
+
+def _inline_html(chunks):
+    # Merge neighbouring chunks that share formatting so tags aren't repeated
+    merged = []
+    for chunk, a in chunks:
+        fmt = (a['weight'], a['underline'], a['strike'], a['link'])
+        if merged and merged[-1][2] == fmt:
+            merged[-1][0] += chunk
+        else:
+            merged.append([chunk, a, fmt])
+    out = []
+    for chunk, a, _ in merged:
+        s = chunk.replace(OBJECT_CHAR, '')
+        if not s:
+            continue
+        s = html.escape(s, quote=False).replace(' ', '<br>')
+        if a['weight'] in (2, 3):
+            s = f'<i>{s}</i>'
+        if a['weight'] in (1, 3):
+            s = f'<b>{s}</b>'
+        if a['underline']:
+            s = f'<u>{s}</u>'
+        if a['strike']:
+            s = f'<s>{s}</s>'
+        if a['link']:
+            s = f'<a href="{html.escape(a["link"])}">{s}</a>'
+        out.append(s)
+    return ''.join(out)
+
+
+def _block_style(attrs, in_list=False):
+    style = ''
+    if attrs['indent'] and not in_list:  # list indent is shown by nesting
+        style += f'margin-left: {attrs["indent"] * INDENT_EM}em; '
+    if attrs['quote']:
+        style += QUOTE_STYLE
+    return f' style="{style.strip()}"' if style else ''
+
+
+def _paragraph_html(attrs, inner):
+    style = attrs['style']
+    if style == STYLE_TITLE:
+        inner = f'<b style="font-size: 1.4em">{inner}</b>'
+    elif style == STYLE_HEADING:
+        inner = f'<b style="font-size: 1.2em">{inner}</b>'
+    elif style == STYLE_SUBHEADING:
+        inner = f'<b>{inner}</b>'
+    elif style == STYLE_MONOSPACED:
+        inner = f'<tt>{inner}</tt>'
+    return f'<div{_block_style(attrs)}>{inner or "<br>"}</div>'
+
+
+def _list_html(items):
+    """Render consecutive list paragraphs as one (possibly nested) list block."""
+    out, stack = [], []
+    for attrs, inner in items:
+        level = attrs['indent']
+        tag = 'ol' if attrs['style'] == STYLE_NUMBERED else 'ul'
+        while len(stack) > level + 1:
+            out.append(f'</li></{stack.pop()}>')
+        if len(stack) == level + 1 and stack[-1] != tag:
+            out.append(f'</li></{stack.pop()}>')
+        if len(stack) == level + 1:
+            out.append('</li>')
+        while len(stack) < level + 1:
+            cls = ' class="Apple-dash-list"' if attrs['style'] == STYLE_DASH else ''
+            out.append(f'<{tag}{cls}>')
+            stack.append(tag)
+        if attrs['style'] == STYLE_CHECKLIST:
+            inner = ('&#9745; ' if attrs['checked'] else '&#9744; ') + inner
+        out.append(f'<li{_block_style(attrs, in_list=True)}>{inner}')
+    while stack:
+        out.append(f'</li></{stack.pop()}>')
+    return ''.join(out)
+
+
+def note_to_html(text, runs):
+    blocks, list_items = [], []
+    for attrs, chunks in _paragraphs(text, runs):
+        inner = _inline_html(chunks)
+        if attrs['style'] in LIST_STYLES:
+            list_items.append((attrs, inner))
+            continue
+        if list_items:
+            blocks.append(_list_html(list_items))
+            list_items = []
+        blocks.append(_paragraph_html(attrs, inner))
+    if list_items:
+        blocks.append(_list_html(list_items))
+    return '\n'.join(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -127,16 +310,26 @@ def _split_top_level_elements(body):
         tag = m.group(1).lower()
         close_tag = f'</{tag}>'
 
-        # For divs: find first </div> after open (they don't nest in Notes)
-        # For ul/ol: find first </ul> or </ol>
-        end = content.find(close_tag, m.end())
+        if tag == 'div':
+            # Divs don't nest in note bodies: the first </div> closes it
+            end = content.find(close_tag, m.end())
+            block_end = end + len(close_tag)
+        else:
+            # Lists may nest: find the matching close tag
+            end, depth = -1, 1
+            for t in re.finditer(r'<(/?)(?:ul|ol)\b[^>]*>', content[m.end():], re.IGNORECASE):
+                depth += -1 if t.group(1) else 1
+                if depth == 0:
+                    end = m.end() + t.start()
+                    block_end = m.end() + t.end()
+                    break
         if end == -1:
             pos = m.end()
             continue
 
-        block = content[m.start(): end + len(close_tag)]
+        block = content[m.start(): block_end]
         yield block
-        pos = end + len(close_tag)
+        pos = block_end
 
 
 def find_date_sections(note_body):

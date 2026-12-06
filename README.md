@@ -4,8 +4,8 @@ A small macOS script that picks a random dated entry from your Apple Notes **Dai
 
 ## How it works
 
-1. Uses AppleScript (`osascript`) to find a folder named `Daily Archive` in any Notes account and list every note in it, including notes in its subfolders.
-2. Shuffles the notes and reads the HTML body of each one in turn until it finds one with dated sections.
+1. Reads the Notes database (`~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`, read-only) to find every note in a folder named `Daily Archive` in any account, including notes in its subfolders. Password-protected and deleted notes are skipped.
+2. Shuffles the notes and renders each one in turn to HTML until it finds one with dated sections. Rendering keeps block quotes, indentation, nested lists, checklists, headings, links, and bold/italic/underline/strikethrough. (The database is used instead of AppleScript because AppleScript's note HTML drops block quotes and indentation.)
 3. Splits the note into sections. A section starts at a line containing only a date and runs until the next date line. These date formats are recognized:
    - `09/01/2026`
    - `Sep 1, 2026` / `September 1st, 2026`
@@ -17,6 +17,7 @@ A small macOS script that picks a random dated entry from your Apple Notes **Dai
 ## Requirements
 
 - macOS with the Notes app and a folder named `Daily Archive`
+- Full Disk Access for the Python that runs the script, so it can read the Notes database
 - Python 3 (standard library only, nothing to install)
 - A Gmail account with 2-Step Verification turned on and an [App Password](https://myaccount.google.com/apppasswords)
 
@@ -32,7 +33,7 @@ The installer:
 2. Writes a LaunchAgent to `~/Library/LaunchAgents/<launchd_label>.plist` that runs the script every day at **8:00 AM**.
 3. Loads the agent with `launchctl` (if an older version was loaded, it is unloaded first).
 
-The first time it runs, macOS will ask for permission to let Python/Terminal control Notes. Allow it, or the script won't be able to read your notes.
+The script reads the Notes database, which macOS protects. Grant **Full Disk Access** to the Python interpreter the LaunchAgent runs (`command -v python3`, or the path in the plist) in System Settings › Privacy & Security › Full Disk Access. To run it by hand, your terminal app needs Full Disk Access too. If access is missing, `emailer.log` shows a "cannot open ... NoteStore.sqlite" error.
 
 ## Configuration
 
@@ -76,6 +77,12 @@ Send one now:
 
 ```bash
 python3 daily_notes_emailer.py
+```
+
+Run the unit tests:
+
+```bash
+python3 -m unittest test_daily_notes_emailer
 ```
 
 ## Logs
